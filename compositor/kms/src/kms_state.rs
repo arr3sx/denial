@@ -659,7 +659,7 @@ impl ScanoutAllocator {
             modifiers,
         )?;
         if let Some(transfer) = &mut self.transfer
-            && !transfer.scene_formats.is_empty()
+            && transfer.scene_formats.iter().next().is_some()
         {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
@@ -1489,7 +1489,7 @@ impl OutputSwapchains {
                 );
                 used_destination_formats = true;
             }
-            if formats.is_empty() && egl_render_formats.is_empty() {
+            if formats.is_empty() && egl_render_formats.iter().next().is_none() {
                 let plane_formats = &scanout.surface.plane_info().formats;
                 let mut modifiers: Vec<Modifier> = plane_formats
                     .iter()
