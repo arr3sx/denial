@@ -3,12 +3,12 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize};
 use denial_core::volition::CursorPlane;
-use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
+use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf, DmabufFlags};
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, Fourcc, Modifier};
@@ -900,6 +900,88 @@ pub enum SceneTarget {
     IfDirect,
 }
 
+/// Allocate a linear DMA-BUF via Android `/dev/ion` or `/dev/dma_heap/system`
+/// when the DRM driver (e.g. Unisoc `sprd_drm`) cannot export a PRIME fd from a
+/// GBM dumb buffer (`PRIME_HANDLE_TO_FD` returns `ENOSYS`).
+fn allocate_ion_dmabuf(size: PixelSize, code: Fourcc) -> Result<Dmabuf, Box<dyn Error>> {
+    let stride = ((size.width * 4) + 63) & !63;
+    let len = u64::from(stride)
+        .checked_mul(u64::from(size.height))
+        .ok_or("ION dma-buf byte size overflow")?;
+
+    let mut dma_fd: Option<OwnedFd> = None;
+
+    if let Ok(ion) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/ion") {
+        #[repr(C)]
+        struct IonAllocationData {
+            len: u64,
+            heap_id_mask: u32,
+            flags: u32,
+            fd: u32,
+            unused: u32,
+        }
+        const ION_IOC_ALLOC: libc::Ioctl = 0xc018_4900_u32 as libc::Ioctl;
+        for mask in [1u32, 2, 4, 8, 16] {
+            let mut data = IonAllocationData {
+                len,
+                heap_id_mask: mask,
+                flags: 0,
+                fd: 0,
+                unused: 0,
+            };
+            // SAFETY: IonAllocationData matches Linux 4.12+ ION_IOC_ALLOC ABI.
+            let rc = unsafe { libc::ioctl(ion.as_raw_fd(), ION_IOC_ALLOC, &mut data) };
+            if rc == 0 && (data.fd as i32) >= 0 {
+                // SAFETY: kernel returned a newly created owned dma-buf fd.
+                dma_fd = Some(unsafe { OwnedFd::from_raw_fd(data.fd as i32) });
+                break;
+            }
+        }
+    }
+
+    if dma_fd.is_none()
+        && let Ok(heap) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/dma_heap/system")
+    {
+        #[repr(C)]
+        struct DmaHeapAllocationData {
+            len: u64,
+            fd: u32,
+            fd_flags: u32,
+            heap_flags: u64,
+        }
+        const DMA_HEAP_IOCTL_ALLOC: libc::Ioctl = 0xc018_4800_u32 as libc::Ioctl;
+        let mut data = DmaHeapAllocationData {
+            len,
+            fd: 0,
+            fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+            heap_flags: 0,
+        };
+        // SAFETY: DmaHeapAllocationData matches Linux DMA_HEAP_IOCTL_ALLOC ABI.
+        let rc = unsafe { libc::ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC, &mut data) };
+        if rc == 0 && (data.fd as i32) >= 0 {
+            // SAFETY: kernel returned a newly created owned dma-buf fd.
+            dma_fd = Some(unsafe { OwnedFd::from_raw_fd(data.fd as i32) });
+        }
+    }
+
+    let owned = dma_fd.ok_or("failed to allocate fallback dma-buf from /dev/ion or /dev/dma_heap/system")?;
+    let mut builder = Dmabuf::builder(
+        (i32::try_from(size.width)?, i32::try_from(size.height)?),
+        code,
+        Modifier::Invalid,
+        DmabufFlags::empty(),
+    );
+    if !builder.add_plane(owned, 0, stride) {
+        return Err("failed to attach fallback ION plane to Dmabuf".into());
+    }
+    builder
+        .build()
+        .ok_or_else(|| "failed to build fallback ION Dmabuf".into())
+}
+
 struct SceneRenderBuffer {
     dmabuf: Dmabuf,
     _buffer: GbmBuffer,
@@ -920,7 +1002,10 @@ impl SceneRenderBuffer {
             )
             .into());
         }
-        let dmabuf = buffer.export()?;
+        let dmabuf = match buffer.export() {
+            Ok(dmabuf) => dmabuf,
+            Err(_) => allocate_ion_dmabuf(size, code)?,
+        };
         Ok(Self {
             dmabuf,
             _buffer: buffer,
@@ -946,9 +1031,12 @@ impl OverlayBuffer {
     ) -> Result<Self, Box<dyn Error>> {
         let buffer =
             allocator.create_buffer(size.width, size.height, Fourcc::Argb8888, modifiers)?;
-        let dmabuf = buffer.export()?;
+        let (dmabuf, ion_fallback) = match buffer.export() {
+            Ok(dmabuf) => (dmabuf, false),
+            Err(_) => (allocate_ion_dmabuf(size, Fourcc::Argb8888)?, true),
+        };
         // As the output buffer beside it (`ScanoutBuffer::allocate_gbm`).
-        let framebuffer = if cross_device {
+        let framebuffer = if cross_device || ion_fallback {
             framebuffer_from_prime_dmabuf(drm_fd, &dmabuf)?
         } else {
             framebuffer_from_scanout_bo(drm_fd, &buffer, Fourcc::Argb8888)?
@@ -991,9 +1079,19 @@ impl ScanoutBuffer {
         modifiers: &[Modifier],
     ) -> Result<Self, Box<dyn Error>> {
         let buffer = allocator.create_buffer(size.width, size.height, code, modifiers)?;
-        let format = smithay::backend::allocator::Buffer::format(&buffer);
-        let dmabuf = buffer.export()?;
-        let framebuffer = if cross_device {
+        let mut format = smithay::backend::allocator::Buffer::format(&buffer);
+        let (dmabuf, ion_fallback) = match buffer.export() {
+            Ok(dmabuf) => (dmabuf, false),
+            Err(_) => {
+                let ion_dmabuf = allocate_ion_dmabuf(size, code)?;
+                format = Format {
+                    code,
+                    modifier: Modifier::Invalid,
+                };
+                (ion_dmabuf, true)
+            }
+        };
+        let framebuffer = if cross_device || ion_fallback {
             framebuffer_from_prime_dmabuf(drm_fd, &dmabuf)?
         } else {
             framebuffer_from_scanout_bo(drm_fd, &buffer, code)?
@@ -1827,7 +1925,10 @@ impl ScreenshotBuffer {
     ) -> Result<Self, Box<dyn Error>> {
         let buffer =
             allocator.create_buffer(size.width, size.height, Fourcc::Xrgb8888, &[modifier])?;
-        let dmabuf = buffer.export()?;
+        let dmabuf = match buffer.export() {
+            Ok(dmabuf) => dmabuf,
+            Err(_) => allocate_ion_dmabuf(size, Fourcc::Xrgb8888)?,
+        };
         Ok(Self {
             dmabuf,
             _buffer: buffer,
