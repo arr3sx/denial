@@ -1059,7 +1059,7 @@ pub struct ScanoutBuffer {
     format: Format,
     render_target: Option<SceneRenderBuffer>,
     overlay: Option<OverlayBuffer>,
-    _buffer: GbmBuffer,
+    _buffer: Option<GbmBuffer>,
     scene_transfer: Option<SceneTransferBuffers>,
 }
 
@@ -1080,23 +1080,39 @@ impl ScanoutBuffer {
         code: Fourcc,
         modifiers: &[Modifier],
     ) -> Result<Self, Box<dyn Error>> {
-        let buffer = allocator.create_buffer(size.width, size.height, code, modifiers)?;
-        let mut format = smithay::backend::allocator::Buffer::format(&buffer);
-        let (dmabuf, ion_fallback) = match buffer.export() {
-            Ok(dmabuf) => (dmabuf, false),
-            Err(_) => {
-                let ion_dmabuf = allocate_ion_dmabuf(size, code)?;
-                format = Format {
-                    code,
-                    modifier: Modifier::Invalid,
-                };
-                (ion_dmabuf, true)
-            }
-        };
+        let (buffer, dmabuf, format, ion_fallback) =
+            match allocator.create_buffer(size.width, size.height, code, modifiers) {
+                Ok(buffer) => {
+                    let mut format = smithay::backend::allocator::Buffer::format(&buffer);
+                    match buffer.export() {
+                        Ok(dmabuf) => (Some(buffer), dmabuf, format, false),
+                        Err(_) => {
+                            let ion_dmabuf = allocate_ion_dmabuf(size, code)?;
+                            format = Format {
+                                code,
+                                modifier: Modifier::Invalid,
+                            };
+                            (Some(buffer), ion_dmabuf, format, true)
+                        }
+                    }
+                }
+                Err(gbm_err) => {
+                    warn!(%gbm_err, "GBM scanout buffer allocation failed; using direct ION DMA-BUF");
+                    let ion_dmabuf = allocate_ion_dmabuf(size, code)?;
+                    let format = Format {
+                        code,
+                        modifier: Modifier::Invalid,
+                    };
+                    (None, ion_dmabuf, format, true)
+                }
+            };
         let framebuffer = if cross_device || ion_fallback {
             framebuffer_from_prime_dmabuf(drm_fd, &dmabuf)?
         } else {
-            framebuffer_from_scanout_bo(drm_fd, &buffer, code)?
+            let bo = buffer
+                .as_ref()
+                .ok_or("missing GBM scanout buffer for non-PRIME framebuffer")?;
+            framebuffer_from_scanout_bo(drm_fd, bo, code)?
         };
         Ok(Self {
             framebuffer,
@@ -1490,20 +1506,7 @@ impl OutputSwapchains {
                 used_destination_formats = true;
             }
             if formats.is_empty() && egl_render_formats.iter().next().is_none() {
-                let plane_formats = &scanout.surface.plane_info().formats;
-                let mut modifiers: Vec<Modifier> = plane_formats
-                    .iter()
-                    .filter(|format| {
-                        format.code == Fourcc::Xrgb8888
-                            && (format.modifier == Modifier::Linear
-                                || format.modifier == Modifier::Invalid)
-                    })
-                    .map(|format| format.modifier)
-                    .collect();
-                if modifiers.is_empty() {
-                    modifiers.push(Modifier::Linear);
-                    modifiers.push(Modifier::Invalid);
-                }
+                let modifiers = vec![Modifier::Linear, Modifier::Invalid];
                 warn!(
                     output = %scanout.output.name,
                     ?modifiers,
