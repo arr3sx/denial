@@ -409,6 +409,12 @@ impl FlutterGlHandler {
     }
 }
 
+enum PresentGlesFence {
+    Fence(OwnedFd),
+    SyncFinished,
+    Fatal,
+}
+
 impl FlutterGlHandler {
     /// Lazily binds the raster EGL context on the calling thread when a GLES
     /// fallback path (client conversion, scanout blit, retired GL binding
@@ -417,9 +423,10 @@ impl FlutterGlHandler {
         lock(&self.render_context).make_current() && self.ensure_gl().is_ok()
     }
 
-    /// Fences the raster context's work for this present. On failure the
-    /// frame's samples are finished and released and the runtime is told.
-    fn present_gles_fence(&self) -> Option<OwnedFd> {
+    /// Fences the raster context's work for this present. Falls back to
+    /// synchronous glFinish() when EGL_ANDROID_native_fence_sync is unavailable
+    /// (e.g. Mesa llvmpipe/kms_swrast).
+    fn present_gles_fence(&self) -> PresentGlesFence {
         let mut context = lock(&self.render_context);
         if !context.make_current() {
             drop(context);
@@ -432,7 +439,7 @@ impl FlutterGlHandler {
                 generation: self.generation,
                 reason,
             });
-            return None;
+            return PresentGlesFence::Fatal;
         }
         let gl = match self.ensure_gl() {
             Ok(gl) => gl,
@@ -447,7 +454,7 @@ impl FlutterGlHandler {
                     generation: self.generation,
                     reason,
                 });
-                return None;
+                return PresentGlesFence::Fatal;
             }
         };
         // The fence also follows the composer's submissions.
@@ -459,12 +466,8 @@ impl FlutterGlHandler {
             );
             EGLFence::create(context.display())
         };
-        let fence = match created_fence {
+        match created_fence {
             Ok(fence) => {
-                // The fence follows Flutter's render commands. Flushing
-                // publishes the native sync_file without waiting for GPU
-                // completion on the raster thread.
-                // SAFETY: present runs with the raster context current.
                 {
                     let _stage = RenderAuditCallbackTimer::new(
                         self.render_audit.as_ref(),
@@ -481,42 +484,28 @@ impl FlutterGlHandler {
                     fence.export()
                 };
                 match exported_fence {
-                    Ok(fence) => Some(fence),
+                    Ok(fence) => PresentGlesFence::Fence(fence),
                     Err(error) => {
-                        let reason =
-                            format!("could not export the required Flutter native fence: {error}");
-                        error!(%error, "required Flutter native fence export failed");
-                        // Complete outstanding sampling only so teardown
-                        // can release imported client buffers safely. This
-                        // frame is not published as an unfenced fallback.
-                        self.gles_finish();
-                        let sampled = self.seal_sampled_buffers();
-                        let _ = self.publish_sampled_buffer_release(None, sampled);
-                        let _ = self.events.send(RuntimeEvent::FatalRender {
-                            generation: self.generation,
-                            reason,
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            warn!(%error, "EGL native fence export unavailable; falling back to synchronous glFinish presentation");
                         });
-                        return None;
+                        drop(context);
+                        self.gles_finish();
+                        PresentGlesFence::SyncFinished
                     }
                 }
             }
             Err(error) => {
-                let reason = format!("could not create the required Flutter native fence: {error}");
-                error!(%error, "required Flutter native fence creation failed");
-                // Complete outstanding sampling only so teardown can
-                // release imported client buffers safely. This frame is
-                // not published as an unfenced fallback.
-                self.gles_finish();
-                let sampled = self.seal_sampled_buffers();
-                let _ = self.publish_sampled_buffer_release(None, sampled);
-                let _ = self.events.send(RuntimeEvent::FatalRender {
-                    generation: self.generation,
-                    reason,
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    warn!(%error, "EGL native fence creation unavailable; falling back to synchronous glFinish presentation");
                 });
-                return None;
+                drop(context);
+                self.gles_finish();
+                PresentGlesFence::SyncFinished
             }
-        };
-        fence
+        }
     }
 }
 
@@ -1149,11 +1138,15 @@ impl OpenGlHandler for FlutterGlHandler {
                 // nothing on GLES to flush or fence.
                 Some(None) if !needs_blit && !has_transfer => None,
                 _ => match self.present_gles_fence() {
-                    Some(fence) => {
+                    PresentGlesFence::Fence(fence) => {
                         self.composer_gles_fenced(&fence);
                         Some(fence)
                     }
-                    None => {
+                    PresentGlesFence::SyncFinished => {
+                        self.composer_wait_idle();
+                        None
+                    }
+                    PresentGlesFence::Fatal => {
                         self.composer_wait_idle();
                         return false;
                     }
