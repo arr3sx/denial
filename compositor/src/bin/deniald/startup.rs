@@ -564,7 +564,9 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             render_device.display()
         )
     })?;
-    scanout_allocator.enable_scene_transfer(gbm.clone(), render_fd.clone(), &egl_display)?;
+    if !egl_display.dmabuf_render_formats().is_empty() {
+        scanout_allocator.enable_scene_transfer(gbm.clone(), render_fd.clone(), &egl_display)?;
+    }
     if let Ok(Some(node)) = smithay::backend::egl::EGLDevice::device_for_display(&egl_display)
         .and_then(|device| device.try_get_render_node())
         && let Some(path) = node.dev_path()

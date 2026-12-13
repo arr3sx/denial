@@ -140,6 +140,163 @@ pub(super) struct GlTargetInfo {
     pub(super) gl_format: u32,
     pub(super) needs_blit: bool,
     pub(super) has_transfer: bool,
+    pub(super) has_cpu_scanout: bool,
+}
+
+struct CpuScanout {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+    stride: usize,
+    width: u32,
+    height: u32,
+    scratch: Vec<u8>,
+    initialized: bool,
+}
+
+// SAFETY: `CpuScanout` owns a unique `mmap` mapping and is only accessed under
+// `FlutterGlHandler::cpu_scanouts`'s mutex.
+unsafe impl Send for CpuScanout {}
+
+impl Drop for CpuScanout {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `ptr` and `len` came from a successful `libc::mmap` in `from_dmabuf`.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+}
+
+fn dma_buf_sync(fd: &OwnedFd, flags: u64) {
+    #[repr(C)]
+    struct DmaBufSync {
+        flags: u64,
+    }
+    const DMA_BUF_IOCTL_SYNC: libc::Ioctl = 0x4008_6200_u32 as libc::Ioctl;
+    let mut sync = DmaBufSync { flags };
+    // SAFETY: `DMA_BUF_IOCTL_SYNC` takes a pointer to `dma_buf_sync`.
+    unsafe {
+        let _ = libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(fd), DMA_BUF_IOCTL_SYNC, &mut sync);
+    }
+}
+
+impl CpuScanout {
+    fn from_dmabuf(dmabuf: &Dmabuf, size: PixelSize) -> Result<Self, Box<dyn Error>> {
+        use std::os::fd::AsRawFd;
+        if dmabuf.num_planes() != 1 {
+            return Err("CPU scanout readback requires single-plane linear DMA-BUF".into());
+        }
+        let offset = dmabuf.offsets().next().unwrap_or(0) as usize;
+        if offset != 0 {
+            return Err("CPU scanout readback requires zero plane offset".into());
+        }
+        let stride = dmabuf.strides().next().unwrap_or(size.width * 4) as usize;
+        let len = stride
+            .checked_mul(size.height as usize)
+            .ok_or("CPU scanout byte size overflow")?;
+        if len == 0 {
+            return Err("CPU scanout buffer has zero size".into());
+        }
+        let fd = dmabuf
+            .handles()
+            .next()
+            .ok_or("scanout DMA-BUF has no plane fd")?
+            .try_clone_to_owned()?;
+        // SAFETY: mapping the linear plane-0 DMA-BUF for shared CPU writes.
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!(
+                "mmap of linear scanout DMA-BUF failed: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        Ok(Self {
+            fd,
+            ptr: ptr.cast(),
+            len,
+            stride,
+            width: size.width,
+            height: size.height,
+            scratch: Vec::new(),
+            initialized: false,
+        })
+    }
+
+    fn readback_from_fbo(&mut self, gl: GlApi, framebuffer: u32, rect: [i32; 4]) {
+        const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+        const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+        const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+        const DMA_BUF_SYNC_START: u64 = 0;
+        const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+        let max_w = self.width as i32;
+        let max_h = self.height as i32;
+        let x0 = rect[0].clamp(0, max_w);
+        let y0 = rect[1].clamp(0, max_h);
+        let x1 = (rect[0].saturating_add(rect[2])).clamp(x0, max_w);
+        let y1 = (rect[1].saturating_add(rect[3])).clamp(y0, max_h);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let row_bytes = (w as usize) * 4;
+        let total_bytes = row_bytes * (h as usize);
+        if self.scratch.len() < total_bytes {
+            self.scratch.resize(total_bytes, 0);
+        }
+
+        let mut prev_fbo = 0i32;
+        let mut prev_align = 4i32;
+        // SAFETY: the Flutter GLES render context is current on this thread and
+        // `self.scratch` has at least `total_bytes` bytes.
+        unsafe {
+            (gl.get_integer_v)(GL_FRAMEBUFFER_BINDING, &mut prev_fbo);
+            (gl.get_integer_v)(GL_PACK_ALIGNMENT, &mut prev_align);
+            (gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
+            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+            (gl.read_pixels)(
+                x0,
+                y0,
+                w,
+                h,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                self.scratch.as_mut_ptr().cast(),
+            );
+            (gl.pixel_store_i)(GL_PACK_ALIGNMENT, prev_align);
+            (gl.bind_framebuffer)(gl::FRAMEBUFFER, prev_fbo as u32);
+        }
+
+        dma_buf_sync(&self.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+        let x0_bytes = (x0 as usize) * 4;
+        for row in 0..(h as usize) {
+            let src = &self.scratch[row * row_bytes..(row + 1) * row_bytes];
+            let dst_offset = ((y0 as usize) + row) * self.stride + x0_bytes;
+            // SAFETY: `y0 + h <= height`, `x0 + w <= width`, `stride >= width * 4`,
+            // so `dst_offset + row_bytes <= self.len`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(dst_offset), row_bytes) };
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xFF;
+            }
+        }
+        dma_buf_sync(&self.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    }
 }
 
 pub(in crate::flutter_runtime) struct FlutterGlHandler {
@@ -149,6 +306,7 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     gl: std::sync::OnceLock<GlApi>,
     target_info: Box<[GlTargetInfo]>,
     targets: Mutex<Vec<GlTarget>>,
+    cpu_scanouts: Mutex<HashMap<u32, CpuScanout>>,
     transfers: HashMap<u32, Arc<crate::gpu_transfer::TransferTarget>>,
     pub(in crate::flutter_runtime) completion_owner: Mutex<Weak<FlutterGlHandler>>,
     shader_blit: Mutex<Option<ShaderBlit>>,
@@ -271,6 +429,7 @@ impl FlutterGlHandler {
 
         let mut depth_stencils = Vec::new();
         let mut targets = Vec::new();
+        let mut cpu_scanouts: HashMap<u32, CpuScanout> = HashMap::new();
         let mut broker_descriptors = Vec::new();
         let mut transfers = HashMap::new();
         let mut composer_view_info = HashMap::new();
@@ -318,6 +477,7 @@ impl FlutterGlHandler {
                         gamut: pool.color.map(|color| color.matrix),
                         pq_white: pool.color.map_or(0.0, |color| color.pq_white),
                         copied: None,
+                        has_cpu_scanout: false,
                     };
                     if let Some(Some(transfer)) = pool.transfers.get(buffer_index) {
                         transfers.insert(fbo, Arc::clone(transfer));
@@ -438,17 +598,31 @@ impl FlutterGlHandler {
                     let scanout_format = AllocatorBuffer::format(*scanout_dmabuf);
                     // Gamut-corrected outputs render off-screen even when the
                     // rest of the session renders straight into scanout.
-                    let offscreen = offscreen_blit || render_dmabuf.is_some();
-                    let image = match render_view(scanout_dmabuf).and_then(|view| {
-                        Ok(raw_render.display().create_image_from_dmabuf(&view)?)
-                    }) {
-                        Ok(image) => image,
-                        Err(error) => {
-                            destroy_targets(gl, &display, &mut targets);
-                            destroy_depth_stencils(gl, &mut depth_stencils);
-                            raw_render.unbind()?;
-                            return Err(error);
-                        }
+                    let mut offscreen = offscreen_blit || render_dmabuf.is_some();
+                    let (scanout_image_ptr, cpu_scanout) = match render_view(scanout_dmabuf)
+                        .and_then(|view| Ok(raw_render.display().create_image_from_dmabuf(&view)?))
+                    {
+                        Ok(image) => (Some(image), None),
+                        Err(error) => match CpuScanout::from_dmabuf(scanout_dmabuf, pool.size) {
+                            Ok(cpu) => {
+                                static LOGGED: std::sync::Once = std::sync::Once::new();
+                                LOGGED.call_once(|| {
+                                    warn!(
+                                        %error,
+                                        "EGL dma-buf import failed; using GLES FBO + CPU readback into linear scanout buffer"
+                                    );
+                                });
+                                offscreen = false;
+                                (None, Some(cpu))
+                            }
+                            Err(cpu_err) => {
+                                warn!(%cpu_err, "CPU scanout fallback also failed");
+                                destroy_targets(gl, &display, &mut targets);
+                                destroy_depth_stencils(gl, &mut depth_stencils);
+                                raw_render.unbind()?;
+                                return Err(error);
+                            }
+                        },
                     };
                     let mut target = GlTarget {
                         output_id: pool.output_id,
@@ -457,22 +631,27 @@ impl FlutterGlHandler {
                         size: pool.size,
                         buffer_index,
                         gl_backed: true,
-                        scanout_image: image as usize,
+                        scanout_image: scanout_image_ptr.map_or(0, |img| img as usize),
                         render_image: 0,
                         scanout_texture: 0,
                         scanout_framebuffer: 0,
                         render_texture: 0,
                         render_framebuffer: 0,
-                        gl_format: match render_dmabuf
-                            .map(|dmabuf| AllocatorBuffer::format(dmabuf).code)
-                        {
-                            Some(Fourcc::Abgr16161616f) => gl::RGBA16F,
-                            _ if scanout_format.code == Fourcc::Xrgb2101010 => gl::RGB10_A2,
-                            _ => gl::RGBA8,
+                        gl_format: if cpu_scanout.is_some() {
+                            gl::RGBA8
+                        } else {
+                            match render_dmabuf
+                                .map(|dmabuf| AllocatorBuffer::format(dmabuf).code)
+                            {
+                                Some(Fourcc::Abgr16161616f) => gl::RGBA16F,
+                                _ if scanout_format.code == Fourcc::Xrgb2101010 => gl::RGB10_A2,
+                                _ => gl::RGBA8,
+                            }
                         },
                         gamut: pool.color.map(|color| color.matrix),
                         pq_white: pool.color.map_or(0.0, |color| color.pq_white),
                         copied: None,
+                        has_cpu_scanout: cpu_scanout.is_some(),
                     };
                     let import_error;
                     // SAFETY: a compatible GLES context is current and all output
@@ -503,7 +682,21 @@ impl FlutterGlHandler {
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+                        if let Some(image) = scanout_image_ptr {
+                            (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+                        } else {
+                            (gl.tex_image_2d)(
+                                gl::TEXTURE_2D,
+                                0,
+                                gl::RGBA8 as i32,
+                                width,
+                                height,
+                                0,
+                                gl::RGBA,
+                                gl::UNSIGNED_BYTE,
+                                ptr::null(),
+                            );
+                        }
                         import_error = (gl.get_error)();
                         (gl.gen_framebuffers)(1, &mut target.scanout_framebuffer);
                         (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.scanout_framebuffer);
@@ -700,6 +893,9 @@ impl FlutterGlHandler {
                     } else {
                         target.render_framebuffer = target.scanout_framebuffer;
                     }
+                    if let Some(cpu) = cpu_scanout {
+                        cpu_scanouts.insert(target.render_framebuffer, cpu);
+                    }
                     if let Some(Some(transfer)) = pool.transfers.get(buffer_index) {
                         transfers.insert(target.render_framebuffer, Arc::clone(transfer));
                     }
@@ -871,6 +1067,7 @@ impl FlutterGlHandler {
                 gl_format: target.gl_format,
                 needs_blit: target.needs_blit(),
                 has_transfer: transfers.contains_key(&target.render_framebuffer),
+                has_cpu_scanout: target.has_cpu_scanout,
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -884,6 +1081,7 @@ impl FlutterGlHandler {
             gl: gl_slot,
             target_info,
             targets: Mutex::new(targets),
+            cpu_scanouts: Mutex::new(cpu_scanouts),
             transfers,
             completion_owner: Mutex::new(Weak::new()),
             shader_blit: Mutex::new(shader_blit),
@@ -1849,6 +2047,41 @@ impl FlutterGlHandler {
         let count = region.write_pixel_rects(&mut rects);
         if !info.needs_blit {
             // KMS shows the scene target itself: what the frame repainted.
+            return Some((!region.is_full()).then(|| rects[..count].to_vec()));
+        }
+        if info.has_cpu_scanout {
+            let gl = match self.ensure_gl() {
+                Ok(gl) => gl,
+                Err(error) => {
+                    error!(%error, "could not load GLES procs for CPU scanout readback");
+                    return None;
+                }
+            };
+            let mut scanouts = lock(&self.cpu_scanouts);
+            let Some(cpu) = scanouts.get_mut(&render_framebuffer) else {
+                error!(
+                    framebuffer = render_framebuffer,
+                    "missing CPU scanout mapping for framebuffer"
+                );
+                return None;
+            };
+            let read_rect = if !cpu.initialized || region.is_full() || count == 0 {
+                [0, 0, info.size.width as i32, info.size.height as i32]
+            } else {
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = 0i32;
+                let mut max_y = 0i32;
+                for r in &rects[..count] {
+                    min_x = min_x.min(r[0]);
+                    min_y = min_y.min(r[1]);
+                    max_x = max_x.max(r[0].saturating_add(r[2]));
+                    max_y = max_y.max(r[1].saturating_add(r[3]));
+                }
+                [min_x, min_y, max_x.saturating_sub(min_x), max_y.saturating_sub(min_y)]
+            };
+            cpu.initialized = true;
+            cpu.readback_from_fbo(gl, render_framebuffer, read_rect);
             return Some((!region.is_full()).then(|| rects[..count].to_vec()));
         }
         // The copy reads what the composer drew.

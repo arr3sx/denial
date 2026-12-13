@@ -109,6 +109,10 @@ pub(super) struct GlTarget {
     /// What the scanout buffer was last copied with; `None` before its
     /// first copy.
     pub(super) copied: Option<CopyState>,
+    /// True when the scanout DMA-BUF could not be imported into EGL (e.g. Mesa
+    /// virpipe) and pixels are copied from `scanout_framebuffer` via
+    /// `glReadPixels` into an `mmap`'d linear scanout buffer.
+    pub(super) has_cpu_scanout: bool,
 }
 
 /// The color state of a copy to scanout. A scanout buffer is its scene
@@ -123,7 +127,7 @@ pub(super) struct CopyState {
 
 impl GlTarget {
     pub(super) fn needs_blit(self) -> bool {
-        self.gl_backed && self.render_framebuffer != self.scanout_framebuffer
+        self.gl_backed && (self.render_framebuffer != self.scanout_framebuffer || self.has_cpu_scanout)
     }
 }
 
@@ -968,6 +972,7 @@ mod lazy_egl_target_tests {
             gamut: None,
             pq_white: 0.0,
             copied: None,
+            has_cpu_scanout: false,
         };
         assert!(!synthetic.needs_blit());
 

@@ -658,7 +658,9 @@ impl ScanoutAllocator {
             code,
             modifiers,
         )?;
-        if let Some(transfer) = &mut self.transfer {
+        if let Some(transfer) = &mut self.transfer
+            && !transfer.scene_formats.is_empty()
+        {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
             let mut direct = buffer.dmabuf.clone();
@@ -1486,6 +1488,31 @@ impl OutputSwapchains {
                     transfer.device.render_formats(),
                 );
                 used_destination_formats = true;
+            }
+            if formats.is_empty() && egl_render_formats.is_empty() {
+                let plane_formats = &scanout.surface.plane_info().formats;
+                let mut modifiers: Vec<Modifier> = plane_formats
+                    .iter()
+                    .filter(|format| {
+                        format.code == Fourcc::Xrgb8888
+                            && (format.modifier == Modifier::Linear
+                                || format.modifier == Modifier::Invalid)
+                    })
+                    .map(|format| format.modifier)
+                    .collect();
+                if modifiers.is_empty() {
+                    modifiers.push(Modifier::Linear);
+                    modifiers.push(Modifier::Invalid);
+                }
+                warn!(
+                    output = %scanout.output.name,
+                    ?modifiers,
+                    "EGL exposes no dma-buf render formats; falling back to linear XR24 scanout with GLES readback"
+                );
+                formats.push(AtlasFormat {
+                    code: Fourcc::Xrgb8888,
+                    modifiers,
+                });
             }
             if formats.is_empty() {
                 return Err(format!(

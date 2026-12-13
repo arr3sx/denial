@@ -23,14 +23,52 @@ pub fn render_blank_target(
         i32::try_from(target_size.height)?,
     )
         .into();
-    let mut framebuffer = renderer.bind(dmabuf)?;
-    let mut frame = renderer.render(&mut framebuffer, render_size, Transform::Normal)?;
-    frame.clear(
-        Color32F::new(0.0, 0.0, 0.0, 1.0),
-        &[Rectangle::from_size(render_size)],
-    )?;
-    frame.finish()?.wait()?;
-    Ok(())
+    match renderer.bind(dmabuf) {
+        Ok(mut framebuffer) => {
+            let mut frame = renderer.render(&mut framebuffer, render_size, Transform::Normal)?;
+            frame.clear(
+                Color32F::new(0.0, 0.0, 0.0, 1.0),
+                &[Rectangle::from_size(render_size)],
+            )?;
+            frame.finish()?.wait()?;
+            Ok(())
+        }
+        Err(error) => {
+            use std::os::fd::AsRawFd;
+            let Some(fd) = dmabuf.handles().next() else {
+                return Err(error.into());
+            };
+            let stride = dmabuf.strides().next().unwrap_or(target_size.width * 4) as usize;
+            let len = stride.saturating_mul(target_size.height as usize);
+            if len == 0 {
+                return Err(error.into());
+            }
+            // SAFETY: mapping plane 0 of the linear scanout dma-buf to clear it to black.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(error.into());
+            }
+            // SAFETY: ptr is a valid writable mapping of `len` bytes.
+            unsafe {
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, len);
+                libc::munmap(ptr, len);
+            }
+            tracing::warn!(
+                %error,
+                "EGL dma-buf bind failed for blank target; cleared scanout buffer via mmap"
+            );
+            Ok(())
+        }
+    }
 }
 
 pub fn render_blank_output_swapchains(
