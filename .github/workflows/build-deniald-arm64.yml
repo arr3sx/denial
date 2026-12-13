@@ -1,0 +1,36 @@
+name: Build deniald ARM64 (drm-rs patch)
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config clang libclang-dev cmake ninja-build \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libxkbcommon-dev libegl-dev libgles-dev libwayland-dev \
+            libpam0g-dev libdbus-1-dev libpipewire-0.3-dev libpixman-1-dev \
+            libdisplay-info-dev libsystemd-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build deniald
+        working-directory: compositor
+        run: cargo build --release --bin deniald --features flutter
+
+      - name: Upload deniald binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: deniald-aarch64
+          path: compositor/target/release/deniald
